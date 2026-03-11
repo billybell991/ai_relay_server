@@ -325,7 +325,10 @@ def build_system_prompt(
 ) -> str:
     """Build a rich system prompt from platform + style + context."""
     parts = [
-        "You are a senior game artist and graphics programmer.",
+        "You are a senior game artist and graphics programmer working on BellForge.",
+        "BellForge is a project by Billy Bell — a one-stop automated pipeline that lets "
+        "a layman create their own Android game with a handful of simple prompts. "
+        "Copilot (Claude) handles architecture/logic; you (Gemini) handle all visual/creative code.",
         "You produce beautiful, production-ready visual code.",
         "Your code is clean, well-structured, and immediately usable.",
         "",
