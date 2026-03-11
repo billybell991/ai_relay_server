@@ -28,9 +28,12 @@ import sys
 import json
 import time
 import logging
+import base64
+from pathlib import Path
 
 from dotenv import load_dotenv
-import google.generativeai as genai
+from google import genai as google_genai
+from google.genai import types as genai_types
 
 # Add our directory to path so prompt_engine imports work
 sys.path.insert(0, os.path.dirname(__file__))
@@ -66,36 +69,48 @@ log = logging.getLogger("mcp-relay")
 # ---------------------------------------------------------------------------
 
 _gemini_ready = False
+_genai_client = None  # New google-genai client for image tools
 
 
 def _ensure_gemini():
-    global _gemini_ready
+    global _gemini_ready, _genai_client
     if _gemini_ready:
         return
     if not GEMINI_API_KEY or GEMINI_API_KEY == "your-api-key-here":
         raise RuntimeError("GEMINI_API_KEY not set. Copy .env.example → .env and add your key.")
-    genai.configure(api_key=GEMINI_API_KEY)
+    _genai_client = google_genai.Client(api_key=GEMINI_API_KEY)
     _gemini_ready = True
     log.info("Gemini configured  model=%s", GEMINI_MODEL)
 
 
 def _call_gemini(prompt: str, system_prompt: str,
-                 temperature: float = 0.7, max_tokens: int = 8192) -> dict:
+                 temperature: float = 0.7, max_tokens: int = 8192,
+                 request_description: str = "") -> dict:
     """Core Gemini call. Returns parsed response dict."""
     _ensure_gemini()
-    model = genai.GenerativeModel(
-        model_name=GEMINI_MODEL,
-        system_instruction=system_prompt,
-    )
-    config = genai.GenerationConfig(temperature=temperature, max_output_tokens=max_tokens)
 
     t0 = time.perf_counter()
-    result = model.generate_content(prompt, generation_config=config)
+    result = _genai_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=genai_types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=temperature,
+            max_output_tokens=max_tokens,
+        ),
+    )
     latency = int((time.perf_counter() - t0) * 1000)
 
     raw_text = result.text or ""
     parsed = parse_response(raw_text)
-    formatted = format_for_copilot(parsed)
+
+    summary = build_summary(
+        request_description=request_description or prompt[:100],
+        parsed=parsed,
+        latency_ms=latency,
+        model=GEMINI_MODEL,
+    )
+    formatted = format_for_copilot(parsed, summary=summary)
 
     log.info("Gemini  %dms  blocks=%d  prompt=%s…",
              latency, len(parsed.code_blocks), prompt[:60])
@@ -381,6 +396,82 @@ TOOLS = [
             "properties": {},
         },
     },
+    {
+        "name": "gemini_generate_image",
+        "description": (
+            "Generate a beautiful, fully-rendered image using Gemini's image generation AI. "
+            "This produces REAL artwork (PNG), not drawing code. Use for game backgrounds, "
+            "character art, item sprites, menu screens — anything that needs polished visuals. "
+            "Save the image to a specified file path. "
+            "AUTOMATION: Just call this directly — no user confirmation needed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": (
+                        "Detailed art prompt. Be vivid: style, mood, lighting, composition, details. "
+                        "Example: 'A haunted Victorian foyer, cel-shaded Borderlands art style, "
+                        "thick ink outlines, dark moody lighting, grand staircase, cobwebs'"
+                    ),
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Absolute file path where the PNG should be saved. Directories will be created.",
+                },
+                "aspect_ratio": {
+                    "type": "string",
+                    "description": "Aspect ratio: '9:16' (portrait), '16:9' (landscape), '1:1' (square). Default '9:16'.",
+                    "default": "9:16",
+                },
+                "model": {
+                    "type": "string",
+                    "description": (
+                        "Image model to use. Options: 'imagen-4.0-generate-001' (highest quality), "
+                        "'imagen-4.0-fast-generate-001' (faster), 'gemini-2.5-flash-image' (fallback). "
+                        "Default: 'gemini-2.5-flash-image'."
+                    ),
+                    "default": "gemini-2.5-flash-image",
+                },
+            },
+            "required": ["prompt", "output_path"],
+        },
+    },
+    {
+        "name": "gemini_analyze_image",
+        "description": (
+            "Send an image to Gemini's vision model for analysis. Use to identify objects, "
+            "extract hotspot coordinates, describe scene elements, or get structured data about "
+            "what's in a generated image. Returns JSON with identified elements and normalized "
+            "coordinates (0-1). Perfect for auto-mapping interactive areas after image generation. "
+            "AUTOMATION: Just call this directly — no user confirmation needed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image_path": {
+                    "type": "string",
+                    "description": "Absolute file path to the image to analyze.",
+                },
+                "analysis_prompt": {
+                    "type": "string",
+                    "description": (
+                        "What to analyze. Example: 'Identify all interactive objects in this game scene. "
+                        "For each, return: id, label, description, and normalized bounding box "
+                        "(x, y, width, height as 0-1 floats). Return as JSON array.'"
+                    ),
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Vision model. Default 'gemini-2.5-flash'.",
+                    "default": "gemini-2.5-flash",
+                },
+                "temperature": _TEMP_SCHEMA,
+            },
+            "required": ["image_path", "analysis_prompt"],
+        },
+    },
 ]
 
 
@@ -452,6 +543,116 @@ def _handle_list_options(_args: dict) -> dict:
     return {"formatted": json.dumps(options, indent=2)}
 
 
+def _handle_generate_image(args: dict) -> dict:
+    """Generate a real PNG image via Gemini's image generation."""
+    _ensure_gemini()
+    prompt = args["prompt"]
+    output_path = args["output_path"]
+    aspect = args.get("aspect_ratio", "9:16")
+    model_name = args.get("model", "gemini-2.5-flash-image")
+
+    log.info("Generating image  model=%s  path=%s", model_name, output_path)
+
+    t0 = time.perf_counter()
+
+    if model_name.startswith("imagen"):
+        # Imagen models use generate_images API
+        result = _genai_client.models.generate_images(
+            model=model_name,
+            prompt=prompt,
+            config=genai_types.GenerateImagesConfig(
+                number_of_images=1,
+                aspect_ratio=aspect,
+            ),
+        )
+        if not result.generated_images:
+            raise RuntimeError("Image generation returned no images. Try a different prompt or model.")
+        image_data = result.generated_images[0].image.image_bytes
+    else:
+        # Gemini Flash Image — uses generate_content with image output
+        result = _genai_client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=genai_types.GenerateContentConfig(
+                response_modalities=["IMAGE", "TEXT"],
+            ),
+        )
+        image_data = None
+        if result.candidates:
+            for part in result.candidates[0].content.parts:
+                if part.inline_data and part.inline_data.mime_type.startswith("image/"):
+                    image_data = part.inline_data.data
+                    break
+        if not image_data:
+            raise RuntimeError("No image in response. Try a more detailed prompt.")
+
+    latency = int((time.perf_counter() - t0) * 1000)
+
+    # Save to disk
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(image_data)
+    size_kb = len(image_data) / 1024
+
+    log.info("Image saved  %s  %.0f KB  %d ms", output_path, size_kb, latency)
+
+    return {
+        "formatted": (
+            f"Image generated successfully.\n"
+            f"  Path: {output_path}\n"
+            f"  Size: {size_kb:.0f} KB\n"
+            f"  Model: {model_name}\n"
+            f"  Latency: {latency} ms\n"
+            f"  Aspect: {aspect}"
+        ),
+    }
+
+
+def _handle_analyze_image(args: dict) -> dict:
+    """Send an image to Gemini vision for analysis (hotspots, descriptions, etc.)."""
+    _ensure_gemini()
+    image_path = args["image_path"]
+    analysis_prompt = args["analysis_prompt"]
+    model_name = args.get("model", "gemini-2.5-flash")
+    temperature = args.get("temperature", 0.3)
+
+    log.info("Analyzing image  model=%s  path=%s", model_name, image_path)
+
+    img_path = Path(image_path)
+    if not img_path.exists():
+        raise FileNotFoundError(f"Image not found: {image_path}")
+
+    image_bytes = img_path.read_bytes()
+    # Detect MIME type from extension
+    ext = img_path.suffix.lower()
+    mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}
+    mime_type = mime_map.get(ext, "image/png")
+
+    t0 = time.perf_counter()
+    result = _genai_client.models.generate_content(
+        model=model_name,
+        contents=[
+            genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+            analysis_prompt,
+        ],
+        config=genai_types.GenerateContentConfig(
+            temperature=temperature,
+            max_output_tokens=8192,
+        ),
+    )
+    latency = int((time.perf_counter() - t0) * 1000)
+
+    raw_text = result.text or ""
+    log.info("Analysis complete  %d ms  %d chars", latency, len(raw_text))
+
+    return {
+        "formatted": (
+            f"Image analysis complete ({latency} ms, model={model_name}):\n\n{raw_text}"
+        ),
+    }
+
+
 # Route table: tool_name → (handler_fn, request_type_if_specialized)
 _TOOL_ROUTES = {
     "ask_gemini":          (_handle_ask_gemini, None),
@@ -463,6 +664,8 @@ _TOOL_ROUTES = {
     "gemini_ui":           (_handle_specialized, "ui_component"),
     "gemini_refine":       (_handle_refine, None),
     "gemini_list_options": (_handle_list_options, None),
+    "gemini_generate_image": (_handle_generate_image, None),
+    "gemini_analyze_image":  (_handle_analyze_image, None),
 }
 
 
