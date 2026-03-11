@@ -1,0 +1,8 @@
+{
+    "servers": {
+        "gemini-relay": {
+            "command": "c:/Stuff/ai_relay_server/venv/Scripts/python.exe",
+            "args": ["c:/Stuff/ai_relay_server/mcp_server.py"]
+        }
+    }
+}
