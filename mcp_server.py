@@ -445,6 +445,8 @@ TOOLS = [
             "extract hotspot coordinates, describe scene elements, or get structured data about "
             "what's in a generated image. Returns JSON with identified elements and normalized "
             "coordinates (0-1). Perfect for auto-mapping interactive areas after image generation. "
+            "Anti-truncation: uses compact JSON format and high token limits internally. "
+            "If response is truncated, automatically retries with tighter constraints. "
             "AUTOMATION: Just call this directly — no user confirmation needed."
         ),
         "inputSchema": {
@@ -457,15 +459,20 @@ TOOLS = [
                 "analysis_prompt": {
                     "type": "string",
                     "description": (
-                        "What to analyze. Example: 'Identify all interactive objects in this game scene. "
-                        "For each, return: id, label, description, and normalized bounding box "
-                        "(x, y, width, height as 0-1 floats). Return as JSON array.'"
+                        "What to analyze. The tool automatically appends anti-truncation "
+                        "instructions (compact JSON, no markdown fences). Example: "
+                        "'Identify all interactive objects in this game scene with bounding boxes.'"
                     ),
                 },
                 "model": {
                     "type": "string",
                     "description": "Vision model. Default 'gemini-2.5-flash'.",
                     "default": "gemini-2.5-flash",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "description": "Max output tokens. Default 8192. Increase for very complex images.",
+                    "default": 8192,
                 },
                 "temperature": _TEMP_SCHEMA,
             },
@@ -608,47 +615,106 @@ def _handle_generate_image(args: dict) -> dict:
     }
 
 
+# Anti-truncation suffix appended to all analysis prompts
+_ANTI_TRUNCATION_SUFFIX = (
+    " Return ONLY compact JSON. No markdown fences, no explanation, no preamble. "
+    'Use compact format: [{"id":"snake_case","label":"Name","box":[x_min,y_min,x_max,y_max]}] '
+    "where box values are normalized 0.0-1.0 with top-left origin. "
+    "Be precise with coordinates. Do not wrap in ```json blocks."
+)
+
+
 def _handle_analyze_image(args: dict) -> dict:
-    """Send an image to Gemini vision for analysis (hotspots, descriptions, etc.)."""
+    """Send an image to Gemini vision for analysis with anti-truncation safeguards."""
     _ensure_gemini()
     image_path = args["image_path"]
     analysis_prompt = args["analysis_prompt"]
     model_name = args.get("model", "gemini-2.5-flash")
     temperature = args.get("temperature", 0.3)
+    max_tokens = args.get("max_tokens", 8192)
 
-    log.info("Analyzing image  model=%s  path=%s", model_name, image_path)
+    log.info("Analyzing image  model=%s  path=%s  max_tokens=%d", model_name, image_path, max_tokens)
 
     img_path = Path(image_path)
     if not img_path.exists():
         raise FileNotFoundError(f"Image not found: {image_path}")
 
     image_bytes = img_path.read_bytes()
-    # Detect MIME type from extension
     ext = img_path.suffix.lower()
     mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                 ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}
     mime_type = mime_map.get(ext, "image/png")
 
+    # Append anti-truncation instructions
+    full_prompt = analysis_prompt + _ANTI_TRUNCATION_SUFFIX
+
+    image_part = genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+
     t0 = time.perf_counter()
     result = _genai_client.models.generate_content(
         model=model_name,
-        contents=[
-            genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-            analysis_prompt,
-        ],
+        contents=[image_part, full_prompt],
         config=genai_types.GenerateContentConfig(
             temperature=temperature,
-            max_output_tokens=8192,
+            max_output_tokens=max_tokens,
         ),
     )
     latency = int((time.perf_counter() - t0) * 1000)
+    raw_text = (result.text or "").strip()
 
-    raw_text = result.text or ""
-    log.info("Analysis complete  %d ms  %d chars", latency, len(raw_text))
+    # Detect truncation: JSON arrays should end with ]
+    truncated = False
+    finish_reason = ""
+    if result.candidates:
+        finish_reason = str(result.candidates[0].finish_reason)
 
+    if raw_text.startswith("[") and not raw_text.endswith("]"):
+        truncated = True
+        log.warning("Truncated response detected (%d chars, finish=%s). Retrying with limit=5 objects...",
+                    len(raw_text), finish_reason)
+
+        # Retry with a constrained prompt: top-N most important objects only
+        retry_prompt = (
+            analysis_prompt
+            + " Return ONLY the 5-8 MOST IMPORTANT interactive objects. "
+            + _ANTI_TRUNCATION_SUFFIX
+        )
+        t0 = time.perf_counter()
+        result = _genai_client.models.generate_content(
+            model=model_name,
+            contents=[image_part, retry_prompt],
+            config=genai_types.GenerateContentConfig(
+                temperature=temperature,
+                max_output_tokens=max_tokens,
+            ),
+        )
+        retry_latency = int((time.perf_counter() - t0) * 1000)
+        latency += retry_latency
+        raw_text = (result.text or "").strip()
+
+        if raw_text.startswith("[") and raw_text.endswith("]"):
+            truncated = False
+            log.info("Retry succeeded: %d chars, %d ms", len(raw_text), retry_latency)
+        else:
+            log.warning("Retry still truncated: %d chars", len(raw_text))
+
+    # Strip markdown fences if Gemini wrapped them anyway
+    if raw_text.startswith("```"):
+        lines = raw_text.split("\n")
+        # Remove first line (```json) and last line (```)
+        if lines[-1].strip() == "```":
+            lines = lines[1:-1]
+        else:
+            lines = lines[1:]
+        raw_text = "\n".join(lines).strip()
+
+    log.info("Analysis complete  %d ms  %d chars  truncated=%s  finish=%s",
+             latency, len(raw_text), truncated, finish_reason)
+
+    status = "COMPLETE" if not truncated else "TRUNCATED (partial data)"
     return {
         "formatted": (
-            f"Image analysis complete ({latency} ms, model={model_name}):\n\n{raw_text}"
+            f"Image analysis {status} ({latency} ms, model={model_name}):\n\n{raw_text}"
         ),
     }
 
